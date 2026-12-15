@@ -6,6 +6,9 @@
 #include <SDL3_ttf/SDL_ttf.h>
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
+#include <X11/Xutil.h>
+#include <X11/keysym.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -22,6 +25,56 @@ static SDL_Renderer *ren;
 static TTF_Font *fuente;
 static struct { char nombre[64]; bool foco, urge; SDL_FRect r; } ws[20];
 static int nws, sock = -1, vol = -1, bat = -1;
+
+/* ---- WiFi con nmcli ---- */
+static struct { char ssid[64]; int senal; bool seg, uso; } red[24];
+static int nred, wifi_senal = 0, brillo = -1;
+static bool cargando;
+
+static void lanzar(char *const argv[]) { /* sin shell: el SSID no puede inyectar nada */
+    if (fork() == 0) { execvp(argv[0], argv); _exit(127); }
+}
+static void leer_wifi(void) {
+    FILE *f = popen("nmcli -t -f IN-USE,SIGNAL,SECURITY,SSID device wifi list --rescan no", "r");
+    if (!f) return;
+    char l[256];
+    nred = wifi_senal = 0;
+    while (nred < 24 && fgets(l, sizeof l, f)) {
+        l[strcspn(l, "\n")] = 0;
+        char *a = strchr(l, ':'), *b = a ? strchr(a + 1, ':') : NULL;
+        char *c = b ? strchr(b + 1, ':') : NULL;
+        if (!c || !c[1]) continue;
+        int n = 0;
+        for (char *q = c + 1; *q && n < 63; q++) {
+            if (*q == '\\' && q[1]) q++;
+            red[nred].ssid[n++] = *q;
+        }
+        red[nred].ssid[n] = 0;
+        red[nred].uso = l[0] == '*';
+        red[nred].senal = atoi(a + 1);
+        red[nred].seg = c > b + 1 && b[1] != '-';
+        if (red[nred].uso) wifi_senal = red[nred].senal;
+        bool repetida = false;
+        for (int i = 0; i < nred; i++) repetida |= !strcmp(red[i].ssid, red[nred].ssid);
+        if (!repetida) nred++;
+    }
+    pclose(f);
+}
+static bool conocida(const char *ssid) {
+    FILE *f = popen("nmcli -t -f NAME connection show", "r");
+    if (!f) return false;
+    char l[128];
+    bool si = false;
+    while (fgets(l, sizeof l, f)) { l[strcspn(l, "\n")] = 0; si |= !strcmp(l, ssid); }
+    pclose(f);
+    return si;
+}
+static void conectar_wifi(char *ssid, char *clave) {
+    char *nueva[] = {"nmcli", "device", "wifi", "connect", ssid,
+                     clave ? "password" : NULL, clave, NULL};
+    char *vieja[] = {"nmcli", "connection", "up", "id", ssid, NULL};
+    lanzar(!clave && conocida(ssid) ? vieja : nueva);
+}
 
 /* IPC de i3: "i3-ipc" + largo + tipo + datos */
 static char *i3(Uint32 tipo, const char *msg) {
@@ -83,6 +136,18 @@ static void estado(void) {
         if (fscanf(f, "Volume: %f", &v) == 1) vol = (int)(v * 100 + .5f);
         pclose(f);
     }
+    FILE *g;
+    int act = 0, max = 0;
+    if ((g = popen("cat /sys/class/backlight/*/brightness /sys/class/backlight/*/max_brightness 2>/dev/null", "r"))) {
+        if (fscanf(g, "%d %d", &act, &max) == 2 && max) brillo = act * 100 / max;
+        pclose(g);
+    }
+    cargando = false;
+    if ((g = fopen("/sys/class/power_supply/AC/online", "r"))) {
+        cargando = fgetc(g) == '1';
+        fclose(g);
+    }
+    leer_wifi();
     bat = -1;
     for (int i = 0; i < 2 && bat < 0; i++) {
         char r[64];
@@ -117,6 +182,17 @@ static float forma(int i, float x, float y) {
             d = SDL_min(d, SDL_fabsf(x - 11) < 7 ? 9 : caja_d(x, y, 11, 11 + k * 4, 10, .7f));
         }
         return d;
+    }
+    if (i == 4) { /* wifi */
+        float r = SDL_sqrtf((x - 11) * (x - 11) + (y - 18) * (y - 18));
+        float arcos = SDL_min(SDL_fabsf(r - 8), SDL_fabsf(r - 13)) - 1;
+        return SDL_min(SDL_max(arcos, SDL_fabsf(x - 11) - (18 - y)), r - 2.5f);
+    }
+    if (i == 5) { /* sol */
+        float dx = x - 11, dy = y - 11, r = SDL_sqrtf(dx * dx + dy * dy);
+        float rayo = SDL_min(SDL_min(SDL_fabsf(dx), SDL_fabsf(dy)),
+                             SDL_min(SDL_fabsf(dx - dy), SDL_fabsf(dx + dy)) * .707f) - .8f;
+        return SDL_min(r - 4, SDL_max(rayo, SDL_max(6.5f - r, r - 10)));
     }
     /* 3: punto luminoso */
     float r = SDL_sqrtf((x - 11) * (x - 11) + (y - 11) * (y - 11)) / 11;
@@ -189,6 +265,20 @@ static void fondo(float ancho, float t, int mes) {
         franja(a, d, ancho, (SDL_FColor){1, 1, 1, .18f}, (SDL_FColor){1, 1, 1, 0});
     }
 }
+static void bateria(float x, Uint64 t) {
+    SDL_SetRenderDrawColor(ren, 255, 255, 255, 190);
+    SDL_FRect marco = {x, 15, 28, 14}, punta = {x + 29, 19, 2, 6};
+    SDL_RenderRect(ren, &marco);
+    SDL_RenderFillRect(ren, &punta);
+    int n = (bat + 10) / 20;
+    for (int i = 0; i < 5; i++) {
+        bool on = i < n || (cargando && i == (int)(t / 400 % 5));
+        if (bat <= 20 && !cargando) SDL_SetRenderDrawColor(ren, 255, 90, 90, on ? 255 : 40);
+        else SDL_SetRenderDrawColor(ren, 255, 255, 255, on ? 230 : 40);
+        SDL_FRect seg = {x + 2 + i * 5, 17, 4, 10};
+        SDL_RenderFillRect(ren, &seg);
+    }
+}
 static void clic(SDL_AudioStream *au) {
     static float m[2400]; /* 50 ms a 48 kHz */
     for (int i = 0; i < 2400; i++) {
@@ -235,9 +325,15 @@ int main(int argc, char **argv) {
         au = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &sp, NULL, NULL);
         if (au) SDL_ResumeAudioStreamDevice(au);
     }
-    SDL_Texture *ic[4];
-    for (int i = 0; i < 4; i++) ic[i] = icono(i);
+    SDL_Texture *ic[6];
+    for (int i = 0; i < 6; i++) ic[i] = icono(i);
 
+    signal(SIGCHLD, SIG_IGN);
+    Display *kb = XOpenDisplay(NULL); /* conexion aparte para teclear la clave */
+    SDL_FRect zona[4] = {0}, rz[24] = {0};
+    bool panel = false, pide = false;
+    char clave[64] = "", destino[64] = "";
+    int desde = 0;
     float uso = 0, sel = 0, selw = 0;
     char antes[64] = "";
     Uint64 t_ws = 0, t_cpu = 0, t_info = 0, previo = 0;
@@ -248,8 +344,30 @@ int main(int argc, char **argv) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_QUIT) vivo = false;
-            if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT) {
-                SDL_FPoint m = {e.button.x, e.button.y};
+            SDL_FPoint m;
+            SDL_GetMouseState(&m.x, &m.y);
+            if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && panel) {
+                if (e.button.button != SDL_BUTTON_LEFT) {
+                    panel = pide = false;
+                    XUngrabKeyboard(kb, CurrentTime);
+                    XFlush(kb);
+                } else if (!pide)
+                    for (int i = desde; i < nred; i++)
+                        if (SDL_PointInRectFloat(&m, &rz[i])) {
+                            snprintf(destino, sizeof destino, "%s", red[i].ssid);
+                            clic(au);
+                            if (red[i].seg && !conocida(destino)) {
+                                pide = true;
+                                clave[0] = 0;
+                                XGrabKeyboard(kb, DefaultRootWindow(kb), False,
+                                              GrabModeAsync, GrabModeAsync, CurrentTime);
+                                XFlush(kb);
+                            } else {
+                                conectar_wifi(destino, NULL);
+                                panel = false;
+                            }
+                        }
+            } else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT) {
                 for (int i = 0; i < nws; i++)
                     if (SDL_PointInRectFloat(&m, &ws[i].r)) {
                         char c[96];
@@ -257,14 +375,47 @@ int main(int argc, char **argv) {
                         free(i3(0, c));
                         t_ws = 0;
                     }
+                if (SDL_PointInRectFloat(&m, &zona[0])) {
+                    free(i3(0, "exec --no-startup-id wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"));
+                    clic(au);
+                }
+                if (SDL_PointInRectFloat(&m, &zona[2])) {
+                    char *scan[] = {"nmcli", "device", "wifi", "rescan", NULL};
+                    lanzar(scan);
+                    panel = true;
+                    desde = 0;
+                    leer_wifi();
+                    t_info = t + 2500;
+                }
             }
             if (e.type == SDL_EVENT_MOUSE_WHEEL) {
-                free(i3(0, e.wheel.y > 0
-                    ? "exec --no-startup-id wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+"
-                    : "exec --no-startup-id wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"));
-                clic(au);
-                t_info = t + 100;
+                const char *c = NULL;
+                if (panel) desde = SDL_clamp(desde - (e.wheel.y > 0 ? 1 : -1), 0, SDL_max(nred - 1, 0));
+                else if (SDL_PointInRectFloat(&m, &zona[0]))
+                    c = e.wheel.y > 0 ? "exec --no-startup-id wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+"
+                                      : "exec --no-startup-id wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-";
+                else if (SDL_PointInRectFloat(&m, &zona[1]))
+                    c = e.wheel.y > 0 ? "exec --no-startup-id brightnessctl set 5%+"
+                                      : "exec --no-startup-id brightnessctl set 5%-";
+                if (c) { free(i3(0, c)); clic(au); t_info = t + 150; }
             }
+        }
+        while (pide && XPending(kb)) { /* escribir la clave */
+            XEvent k;
+            XNextEvent(kb, &k);
+            if (k.type != KeyPress) continue;
+            char c[8];
+            KeySym sym;
+            int n = XLookupString(&k.xkey, c, sizeof c, &sym, NULL);
+            size_t len = strlen(clave);
+            if (sym == XK_BackSpace) { if (len) clave[len - 1] = 0; }
+            else if (sym == XK_Return || sym == XK_Escape) {
+                if (sym == XK_Return) conectar_wifi(destino, clave);
+                memset(clave, 0, sizeof clave);
+                pide = panel = false;
+                XUngrabKeyboard(kb, CurrentTime);
+                XFlush(kb);
+            } else if (n == 1 && c[0] >= 32 && len < 63) { clave[len] = c[0]; clave[len + 1] = 0; }
         }
         if (t >= t_ws) { leer_ws(); t_ws = t + 100; }
         if (t >= t_cpu) { uso = cpu(); t_cpu = t + 1000; }
@@ -280,6 +431,27 @@ int main(int argc, char **argv) {
             pintar(ic[3], x, y, tam, tam, (Uint8)(110 + 90 * SDL_sinf(t * .002f + i * 2)));
         }
 
+        if (panel) {
+            float x = 16;
+            memset(rz, 0, sizeof rz);
+            pintar(ic[4], x, 11, 22, 22, 255);
+            x += 36;
+            if (pide) {
+                char m[160], puntos[64] = "";
+                memset(puntos, '*', strlen(clave));
+                snprintf(m, sizeof m, "Clave de %s: %s_   (Enter conecta, Esc cancela)", destino, puntos);
+                texto(x, m, 255, true);
+            } else
+                for (int i = desde; i < nred && x < p.w - 80; i++) {
+                    char m[96];
+                    snprintf(m, sizeof m, "%s  %d%%%s", red[i].ssid, red[i].senal, red[i].seg ? "" : " (abierta)");
+                    float an = texto(0, m, 0, false) + 36;
+                    rz[i] = (SDL_FRect){x, 0, an, H};
+                    if (red[i].uso) pintar(ic[3], x - 8, -8, an + 16, H + 16, 150);
+                    texto(x + 18, m, red[i].uso ? 255 : 160, true);
+                    x += an;
+                }
+        } else {
         float x = 16, k = 1 - SDL_expf(-dt * 14); /* easing */
         for (int i = 0; i < nws; i++) {
             float an = texto(0, ws[i].nombre, 0, false) + 28;
@@ -306,20 +478,31 @@ int main(int argc, char **argv) {
         strftime(s, sizeof s, "%H:%M", tm);
         der -= texto(0, s, 0, false);
         texto(der, s, 255, true);
-        int val[3] = {vol, bat, (int)(uso * 100)};
-        for (int i = 0; i < 3; i++) {
+        if (bat >= 0) {
+            snprintf(s, sizeof s, "%d%%", bat);
+            der -= texto(0, s, 0, false) + 22;
+            texto(der, s, 220, true);
+            der -= 38;
+            bateria(der, t);
+        }
+        int val[4] = {vol, brillo, wifi_senal, (int)(uso * 100)}, cual[4] = {0, 5, 4, 2};
+        for (int i = 0; i < 4; i++) {
             if (val[i] < 0) continue;
             snprintf(s, sizeof s, "%d%%", val[i]);
-            der -= texto(0, s, 0, false) + 24;
+            float fin = der - 22;
+            der = fin - texto(0, s, 0, false);
             texto(der, s, 220, true);
             der -= 28;
-            pintar(ic[i], der, 11, 22, 22, 210);
+            pintar(ic[cual[i]], der, 11, 22, 22, 210);
+            zona[i] = (SDL_FRect){der, 0, fin - der, H};
+        }
         }
         SDL_RenderPresent(ren);
         SDL_Delay(33);
     }
-    for (int i = 0; i < 4; i++) SDL_DestroyTexture(ic[i]);
+    for (int i = 0; i < 6; i++) SDL_DestroyTexture(ic[i]);
     SDL_DestroyAudioStream(au);
+    XCloseDisplay(kb);
     TTF_CloseFont(fuente);
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(w);
